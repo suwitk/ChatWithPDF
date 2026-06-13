@@ -1,0 +1,460 @@
+openapi: 3.1.0
+info:
+  title: Enterprise Chat with PDF API
+  version: 1.0.0
+  description: |
+    Final MVP API contract for Enterprise Chat with PDF Platform.
+    Architecture decisions: local file storage, OpenAI API, PostgreSQL pgvector,
+    and Outbox DB Polling Worker every 5 seconds.
+servers:
+  - url: https://api.example.com
+    description: Production
+  - url: https://uat-api.example.com
+    description: UAT
+  - url: http://localhost:5000
+    description: Local Development
+tags:
+  - name: Documents
+  - name: Chat
+security:
+  - bearerAuth: []
+paths:
+  /api/documents:
+    post:
+      tags: [Documents]
+      summary: Upload PDF document
+      description: Upload a PDF to local storage, create document metadata, and enqueue processing through outbox_messages.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                title:
+                  type: string
+                tags:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '202':
+          description: Document accepted and pending background processing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          description: File too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [Documents]
+      summary: Get document list
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentStatus'
+        - name: keyword
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Document list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagedDocumentResponse'
+  /api/documents/{documentId}:
+    get:
+      tags: [Documents]
+      summary: Get document detail
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: Document detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentDetailResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Documents]
+      summary: Delete document and all related local file, chunks, chat sessions, and citations
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/documents/{documentId}/retry-processing:
+    post:
+      tags: [Documents]
+      summary: Retry failed document processing
+      description: Reset failed document processing and create a new Pending outbox message.
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+      responses:
+        '202':
+          description: Retry accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentProcessingResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Document is not in Failed state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/chat/sessions:
+    post:
+      tags: [Chat]
+      summary: Create chat session for a completed document
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChatSessionRequest'
+      responses:
+        '201':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSessionResponse'
+        '409':
+          description: Document is not ready for chat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/chat/sessions/{sessionId}:
+    get:
+      tags: [Chat]
+      summary: Get chat session with messages
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Chat session detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatSessionDetailResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/chat/sessions/{sessionId}/messages:
+    post:
+      tags: [Chat]
+      summary: Send a user question to a chat session
+      description: Generate a question embedding, search pgvector chunks for the session document, and return a grounded answer with citations.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChatMessageRequest'
+      responses:
+        '200':
+          description: AI answer message with citations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateChatMessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Document is not ready for chat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    DocumentId:
+      name: documentId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  schemas:
+    DocumentStatus:
+      type: string
+      enum: [Pending, Processing, Completed, Failed, Deleted]
+    DocumentDto:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileName:
+          type: string
+        title:
+          type: string
+        fileSizeBytes:
+          type: integer
+          format: int64
+        contentType:
+          type: string
+        status:
+          $ref: '#/components/schemas/DocumentStatus'
+        totalPages:
+          type: integer
+        totalChunks:
+          type: integer
+        uploadedAt:
+          type: string
+          format: date-time
+        processedAt:
+          type: string
+          format: date-time
+          nullable: true
+        errorMessage:
+          type: string
+          nullable: true
+    DocumentUploadResponse:
+      type: object
+      required: [documentId, status, message]
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/DocumentStatus'
+        message:
+          type: string
+    DocumentProcessingResponse:
+      type: object
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/DocumentStatus'
+        outboxMessageId:
+          type: string
+          format: uuid
+        message:
+          type: string
+    DocumentDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/DocumentDto'
+        - type: object
+          properties:
+            tags:
+              type: array
+              items:
+                type: string
+    PagedDocumentResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentDto'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalItems:
+          type: integer
+    CreateChatSessionRequest:
+      type: object
+      required: [documentId]
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        title:
+          type: string
+    ChatSessionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        documentId:
+          type: string
+          format: uuid
+        title:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ChatSessionDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/ChatSessionResponse'
+        - type: object
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: '#/components/schemas/ChatMessageDto'
+    CreateChatMessageRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        topK:
+          type: integer
+          default: 5
+          minimum: 1
+          maximum: 20
+    CreateChatMessageResponse:
+      type: object
+      properties:
+        userMessage:
+          $ref: '#/components/schemas/ChatMessageDto'
+        assistantMessage:
+          $ref: '#/components/schemas/ChatMessageDto'
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/CitationDto'
+        usage:
+          $ref: '#/components/schemas/TokenUsageDto'
+    ChatMessageDto:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        sessionId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [user, assistant, system]
+        content:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    CitationDto:
+      type: object
+      properties:
+        documentId:
+          type: string
+          format: uuid
+        pageNumber:
+          type: integer
+        chunkId:
+          type: string
+          format: uuid
+        contentPreview:
+          type: string
+        similarityScore:
+          type: number
+          format: float
+        rankNo:
+          type: integer
+    TokenUsageDto:
+      type: object
+      properties:
+        promptTokens:
+          type: integer
+        completionTokens:
+          type: integer
+        totalTokens:
+          type: integer
+        estimatedCostUsd:
+          type: number
+    DeleteResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+    ErrorResponse:
+      type: object
+      required: [traceId, code, message]
+      properties:
+        traceId:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: array
+          items:
+            type: string

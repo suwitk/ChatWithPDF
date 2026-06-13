@@ -1,0 +1,208 @@
+@startuml C4_Context_ChatWithPDF
+!include <C4/C4_Context>
+LAYOUT_WITH_LEGEND()
+Person(user, "Enterprise User", "Business user, SA, Developer, Support Engineer")
+System(chatpdf, "Enterprise Chat with PDF Platform", "AI assistant for PDF knowledge retrieval")
+System_Ext(openai, "OpenAI API", "Embedding and chat completion services")
+System_Ext(monitoring, "Monitoring Platform", "Logs, traces, metrics, alerts")
+SystemDb(pg, "PostgreSQL + pgvector", "Document metadata, chunks, vectors, chats, outbox")
+Rel(user, chatpdf, "Upload PDF, ask questions, view citations", "HTTPS")
+Rel(chatpdf, openai, "Generate embeddings and grounded answers", "HTTPS")
+Rel(chatpdf, pg, "Read/write metadata, chunks, vectors, chats, outbox", "SQL")
+Rel(chatpdf, monitoring, "Send logs, traces, metrics", "OTLP")
+@enduml
+
+@startuml C4_Container_ChatWithPDF
+!include <C4/C4_Container>
+LAYOUT_WITH_LEGEND()
+Person(user, "Enterprise User")
+System_Boundary(system, "Enterprise Chat with PDF Platform") {
+  Container(web, "Web Frontend", "React, TypeScript", "Document management and chat UI")
+  Container(api, "API Service", "ASP.NET Core .NET 10", "REST API, validation, auth, orchestration")
+  Container(worker, "Document Processing Worker", ".NET 10 Worker", "Polls outbox every 5 seconds; extracts text, chunks, embeds")
+  ContainerDb(db, "PostgreSQL + pgvector", "PostgreSQL", "Metadata, chunks, vectors, chat sessions, outbox_messages")
+  Container(storage, "Local File Storage", "Local filesystem", "Original PDF files for MVP")
+}
+System_Ext(openai, "OpenAI API", "Embeddings and answer generation")
+System_Ext(obs, "Observability Platform", "Logs, traces, metrics")
+Rel(user, web, "Uses", "HTTPS")
+Rel(web, api, "Calls REST API", "HTTPS/JSON")
+Rel(api, db, "Read/write metadata and create Pending outbox messages", "SQL")
+Rel(api, storage, "Save/delete PDFs", "File I/O")
+Rel(worker, db, "Poll Pending outbox messages every 5 seconds", "SQL")
+Rel(worker, storage, "Read PDF", "File I/O")
+Rel(worker, db, "Write chunks, vectors, statuses", "SQL")
+Rel(worker, openai, "Generate embeddings", "HTTPS")
+Rel(api, openai, "Generate answer", "HTTPS")
+Rel(api, obs, "Telemetry", "OTLP")
+Rel(worker, obs, "Telemetry", "OTLP")
+@enduml
+
+@startuml C4_Component_ChatWithPDF
+!include <C4/C4_Component>
+LAYOUT_WITH_LEGEND()
+Container_Boundary(api, "API Service - ASP.NET Core .NET 10") {
+  Component(docCtrl, "DocumentsController", "Controller", "POST/GET/DELETE documents and retry-processing")
+  Component(chatCtrl, "ChatSessionsController", "Controller", "Create sessions, get session, post messages")
+  Component(docSvc, "DocumentApplicationService", "Application Service", "Document lifecycle orchestration")
+  Component(chatSvc, "ChatApplicationService", "Application Service", "Session-based RAG orchestration")
+  Component(searchSvc, "VectorSearchService", "Infrastructure Service", "Search top-k chunks")
+  Component(prompt, "PromptBuilder", "Application Component", "Build grounded prompt with citations")
+  Component(storage, "LocalFileStorageService", "Infrastructure Service", "Save/read/delete PDFs on local disk")
+  Component(audit, "AuditService", "Infrastructure Service", "Audit logs and telemetry")
+}
+Container_Boundary(worker, "Worker Service - .NET 10") {
+  Component(poller, "OutboxPollingService", "Background Service", "Poll Pending outbox messages every 5 seconds")
+  Component(processor, "DocumentProcessingWorker", "Worker Component", "Process document job Pending -> Processing -> Completed/Failed")
+  Component(pdf, "PdfTextExtractor", "Infrastructure Service", "Extract text by page")
+  Component(chunker, "ChunkingService", "Application Service", "Create overlapping chunks")
+  Component(embed, "OpenAIEmbeddingService", "Infrastructure Service", "Call OpenAI embeddings API")
+}
+ContainerDb(db, "PostgreSQL + pgvector", "Database")
+System_Ext(openai, "OpenAI API", "AI Services")
+Rel(docCtrl, docSvc, "Uses")
+Rel(chatCtrl, chatSvc, "Uses")
+Rel(docSvc, storage, "Store local PDF")
+Rel(docSvc, db, "CRUD document and outbox")
+Rel(poller, db, "Claim Pending outbox messages")
+Rel(processor, pdf, "Extract text")
+Rel(processor, chunker, "Chunk text")
+Rel(processor, embed, "Generate embeddings")
+Rel(embed, openai, "Embedding request")
+Rel(processor, db, "Store chunks and vectors")
+Rel(chatSvc, searchSvc, "Search context")
+Rel(chatSvc, prompt, "Build prompt")
+Rel(chatSvc, openai, "Generate answer")
+Rel(searchSvc, db, "Vector query")
+Rel(docSvc, audit, "Write audit")
+Rel(chatSvc, audit, "Write audit")
+@enduml
+
+@startuml Sequence_Upload_PDF
+actor User
+participant "React Web UI" as Web
+participant "DocumentsController" as API
+participant "DocumentApplicationService" as DocSvc
+participant "LocalFileStorageService" as Storage
+database "PostgreSQL + pgvector" as DB
+User -> Web: Select PDF and click Upload
+Web -> API: POST /api/documents
+API -> API: Validate PDF type and max 50 MB
+API -> Storage: Save original PDF to local disk
+Storage --> API: local storage_path
+API -> DocSvc: Create document metadata
+DocSvc -> DB: INSERT documents(status='Pending', storage_provider='local')
+DocSvc -> DB: INSERT outbox_messages(type='ProcessDocument', status='Pending')
+API --> Web: 202 Accepted + documentId + status=Pending
+Web --> User: Show Pending/Processing status
+@enduml
+
+@startuml Sequence_Process_PDF_Outbox_Polling
+participant "OutboxPollingService" as Poller
+participant "DocumentProcessingWorker" as Worker
+participant "LocalFileStorageService" as Storage
+participant "PdfTextExtractor" as Pdf
+participant "ChunkingService" as Chunker
+participant "OpenAIEmbeddingService" as Embedding
+participant "OpenAI API" as OpenAI
+database "PostgreSQL + pgvector" as DB
+loop Every 5 seconds
+  Poller -> DB: Claim next Pending outbox message
+  DB --> Poller: ProcessDocument job / none
+end
+Poller -> DB: UPDATE outbox_messages SET status='Processing'
+Poller -> Worker: Process(documentId)
+Worker -> DB: UPDATE documents SET status='Processing', processing_started_at=now()
+Worker -> Storage: Read PDF from local storage_path
+Storage --> Worker: PDF stream
+Worker -> Pdf: Extract text by page
+Pdf --> Worker: PageText[]
+Worker -> Chunker: Create overlapping chunks
+Chunker --> Worker: DocumentChunk[]
+loop For each chunk
+  Worker -> Embedding: Generate embedding(chunk.content)
+  Embedding -> OpenAI: Embeddings API request
+  OpenAI --> Embedding: vector[]
+  Embedding --> Worker: vector[]
+  Worker -> DB: INSERT document_chunks(content, page, embedding)
+end
+Worker -> DB: UPDATE documents SET status='Completed', processed_at=now()
+Worker -> DB: UPDATE outbox_messages SET status='Completed', processed_at=now()
+@enduml
+
+@startuml Sequence_Chat_Session_Message
+actor User
+participant "React Chat UI" as Web
+participant "ChatSessionsController" as API
+participant "ChatApplicationService" as ChatSvc
+participant "OpenAIEmbeddingService" as Embedding
+participant "VectorSearchService" as Search
+participant "PromptBuilder" as Prompt
+database "PostgreSQL + pgvector" as DB
+participant "OpenAI API" as OpenAI
+User -> Web: Ask question in an existing chat session
+Web -> API: POST /api/chat/sessions/{sessionId}/messages
+API -> ChatSvc: AddUserMessage(sessionId, question)
+ChatSvc -> DB: Load session and validate document status=Completed
+DB --> ChatSvc: documentId OK
+ChatSvc -> Embedding: Generate question embedding
+Embedding -> OpenAI: Embeddings API request
+OpenAI --> Embedding: question vector
+Embedding --> ChatSvc: vector
+ChatSvc -> Search: Search top-k chunks(documentId, vector)
+Search -> DB: SELECT chunks ORDER BY embedding <=> vector LIMIT k
+DB --> Search: Top chunks + page numbers + scores
+Search --> ChatSvc: Relevant context
+alt Context found
+  ChatSvc -> Prompt: Build grounded prompt with citations
+  Prompt --> ChatSvc: System + user prompt
+  ChatSvc -> OpenAI: Chat completion request
+  OpenAI --> ChatSvc: Answer
+  ChatSvc -> DB: INSERT user and assistant chat_messages
+  ChatSvc -> DB: INSERT chat_message_citations and ai_usage_logs
+  ChatSvc --> API: userMessage + assistantMessage + citations + usage
+  API --> Web: 200 OK
+  Web --> User: Display answer and citations
+else No relevant context
+  ChatSvc -> DB: INSERT user and assistant no-context messages
+  ChatSvc --> API: No-context answer with empty citations
+  API --> Web: 200 OK
+  Web --> User: Display no-context message
+end
+@enduml
+
+@startuml Sequence_Delete_Document
+actor User
+participant "React Web UI" as Web
+participant "DocumentsController" as API
+participant "DocumentApplicationService" as DocSvc
+participant "LocalFileStorageService" as Storage
+database "PostgreSQL" as DB
+participant "AuditService" as Audit
+User -> Web: Click Delete and confirm
+Web -> API: DELETE /api/documents/{documentId}
+API -> DocSvc: DeleteDocument(documentId)
+DocSvc -> DB: BEGIN transaction
+DocSvc -> DB: Mark document Deleted and remove chunks/sessions/citations
+DocSvc -> Storage: Delete local PDF
+Storage --> DocSvc: Deleted / Not found
+DocSvc -> Audit: Write delete audit log
+DocSvc -> DB: COMMIT
+API --> Web: 200 OK
+Web --> User: Document deleted
+@enduml
+
+@startuml Sequence_Retry_Processing
+actor User
+participant "React Web UI" as Web
+participant "DocumentsController" as API
+participant "DocumentApplicationService" as DocSvc
+database "PostgreSQL" as DB
+User -> Web: Click Retry Processing
+Web -> API: POST /api/documents/{documentId}/retry-processing
+API -> DocSvc: RetryProcessing(documentId)
+DocSvc -> DB: Validate documents.status='Failed'
+DocSvc -> DB: UPDATE documents SET status='Pending', error_message=NULL
+DocSvc -> DB: INSERT outbox_messages(type='ProcessDocument', status='Pending')
+API --> Web: 202 Accepted + status=Pending
+@enduml

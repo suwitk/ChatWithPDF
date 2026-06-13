@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ChatWithPDF.Api/ChatWithPDF.Api.csproj" />
+    <Project Path="src/ChatWithPDF.Application/ChatWithPDF.Application.csproj" />
+    <Project Path="src/ChatWithPDF.Domain/ChatWithPDF.Domain.csproj" />
+    <Project Path="src/ChatWithPDF.Infrastructure/ChatWithPDF.Infrastructure.csproj" />
+    <Project Path="src/ChatWithPDF.Worker/ChatWithPDF.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ChatWithPDF.Tests/ChatWithPDF.Tests.csproj" />
+  </Folder>
+</Solution>

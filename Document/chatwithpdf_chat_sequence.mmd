@@ -1,0 +1,25 @@
+sequenceDiagram
+  actor User
+  participant Web as React Chat UI
+  participant API as Chat Sessions API
+  participant ChatSvc as ChatApplicationService
+  participant Embedding as OpenAIEmbeddingService
+  participant Search as VectorSearchService
+  participant DB as PostgreSQL + pgvector
+  participant OpenAI as OpenAI API
+  User->>Web: Ask question in chat session
+  Web->>API: POST /api/chat/sessions/{sessionId}/messages
+  API->>ChatSvc: AddUserMessage(sessionId, question)
+  ChatSvc->>DB: Load session and validate document status=Completed
+  ChatSvc->>Embedding: Generate question embedding
+  Embedding->>OpenAI: Embeddings API request
+  OpenAI-->>Embedding: Question vector
+  ChatSvc->>Search: Search top-k chunks
+  Search->>DB: Vector similarity query
+  DB-->>Search: Relevant chunks + citations
+  ChatSvc->>OpenAI: Chat completion with grounded context
+  OpenAI-->>ChatSvc: Answer
+  ChatSvc->>DB: Save user message, assistant message, citations, usage
+  ChatSvc-->>API: Messages + citations + usage
+  API-->>Web: 200 OK
+  Web-->>User: Display answer and sources

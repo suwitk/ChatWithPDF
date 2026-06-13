@@ -1,0 +1,16 @@
+# Build output
+bin/
+obj/
+
+# Local runtime storage
+storage/
+
+# User/local settings
+*.user
+*.suo
+.vs/
+.vscode/
+
+# OS files
+Thumbs.db
+Desktop.ini
